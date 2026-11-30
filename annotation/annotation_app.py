@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -611,12 +612,37 @@ def on_unlock(inst):
         flash("info", "Unlocked. Lock it again when you're done editing.")
 
 
+def session_csv() -> bytes:
+    """This annotator's records as held in the session. Includes edits whose save to
+    storage failed, so it works even when storage is broken."""
+    df = pd.DataFrame(list(st.session_state.records.values()), columns=COLUMNS)
+    return df.to_csv(index=False).encode("utf-8")
+
+
+def local_disk_zip() -> tuple[bytes, int]:
+    """Every CSV in the local annotations folder, read straight from disk whatever
+    storage is configured. LocalStorage's folder is relative to the launch directory,
+    so both that and the app folder are checked. Returns (zip bytes, file count)."""
+    roots = {Path(ANNOT_DIR).resolve(), (_APP_DIR / ANNOT_DIR).resolve()}
+    buf, count = io.BytesIO(), 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, root in enumerate(sorted(roots)):
+            for p in sorted(root.glob("*.csv")):
+                zf.write(p, f"{i}_{root.parent.name}/{p.name}")
+                count += 1
+    return buf.getvalue(), count
+
+
 def on_merge():
+    # The result is shown in the sidebar next to the button (not as a flash at the
+    # bottom of the page, where it is easy to miss).
+    st.session_state.pop("export_error", None)
     try:
         st.session_state.export_bytes = merge_all(get_storage())
         st.session_state.export_time = datetime.now().strftime("%H:%M:%S")
     except Exception as exc:
-        flash("error", f"Merging failed: {exc}")
+        st.session_state.pop("export_bytes", None)
+        st.session_state.export_error = f"Merging failed: {exc}"
 
 
 def reset_all(storage) -> int:
@@ -711,6 +737,8 @@ def main():
         st.markdown("**Export**")
         st.caption("Combines every annotator's saved work into one CSV.")
         st.button("Merge all annotations", on_click=on_merge, use_container_width=True)
+        if "export_error" in st.session_state:
+            st.error(st.session_state.export_error)
         if "export_bytes" in st.session_state:
             st.download_button(
                 f"Download shared CSV ({st.session_state.export_time})",
@@ -719,6 +747,14 @@ def main():
                 mime="text/csv",
                 use_container_width=True,
             )
+        st.download_button(
+            "Download my annotations",
+            session_csv(),
+            file_name=annotator_file(st.session_state.annotator),
+            mime="text/csv",
+            help="Your labels as held in this browser tab, including any that failed to save.",
+            use_container_width=True,
+        )
         st.divider()
         if not storage.persistent:
             st.warning(
@@ -732,6 +768,17 @@ def main():
         if st.session_state.annotator == get_secret("admin", DEFAULT_ADMIN):
             st.divider()
             st.markdown("**Admin**")
+            disk_zip, disk_count = local_disk_zip()
+            st.download_button(
+                f"Download files on app disk ({disk_count})",
+                disk_zip,
+                file_name="app_disk_annotations.zip",
+                mime="application/zip",
+                help="Every annotation CSV on the app server's local disk, read directly "
+                     "(no merging, no GitHub).",
+                disabled=disk_count == 0,
+                use_container_width=True,
+            )
             st.caption(
                 "Empties every annotator's saved annotations and the shared CSV. "
                 "This can't be undone. Anyone else signed in should sign out and back "
